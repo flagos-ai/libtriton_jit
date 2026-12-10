@@ -36,6 +36,8 @@ import os
 import sys
 import tempfile
 import types
+import weakref
+from collections import defaultdict
 from itertools import starmap
 from typing import Any, Dict, List
 from unittest.mock import patch
@@ -648,6 +650,7 @@ def run(scripts_dir: str) -> int:
     except LookupError:
         pass
     run_native_checks(resolver, this_file)
+    run_lifetime_checks(resolver, libentry)
     if failures:
         print(f"{failures} check(s) failed", file=sys.stderr)
         return 1
@@ -1063,6 +1066,284 @@ def run_native_checks(resolver, this_file: str) -> None:
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = module
+
+
+class SeenLibTuner(LibTuner):
+    """A LibTuner whose _bench, like some Triton/FlagTree versions, caches
+    per-benchmark state in self.seen_tuned_metas keyed by the launch grid."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.seen_tuned_metas = {}
+        self.grid_refs: List[Any] = []  # shared observer (weak)
+
+    def _bench(self, *args, config, **kwargs):
+        grid = kwargs["grid"]
+        self.grid_refs.append(weakref.ref(grid))
+        self.seen_tuned_metas[(config.kwargs["BLOCK_M"], grid)] = grid
+        p50 = self.timings[self.configs.index(config)]
+        return (p50, p50, p50)
+
+
+class SeenAutotuner(NativeAutotuner):
+    """The same caching in a plain @triton.autotune stand-in."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.seen_tuned_metas = {}
+        self.grid_refs: List[Any] = []
+
+    def _bench(self, *args, config, **meta):
+        grid = meta["grid"]
+        self.grid_refs.append(weakref.ref(grid))
+        self.seen_tuned_metas[(config.kwargs["BLOCK"], grid)] = grid
+        p50 = self.timings[self.configs.index(config)]
+        return [p50, p50, p50]
+
+
+def _all_dead(refs) -> bool:
+    gc.collect()
+    return all(ref() is None for ref in refs)
+
+
+def run_lifetime_checks(resolver, libentry) -> None:
+    """Tuning must not keep the call's arguments alive: the grid captures only
+    what it names, and tuner copies do not share seen_tuned_metas."""
+    mm_args = ["a", "b", "c", "M", "N", "K", "BLOCK_M", "BLOCK_N", "EVEN_K"]
+    holder = types.SimpleNamespace(arg_names=mm_args)
+
+    # (a) a size-only expression captures no tensor, positional or keyword
+    a, b, c = Tensor("torch.float16"), Tensor("torch.float16"), Tensor("torch.float32")
+    extra = Tensor("torch.float32")
+    refs = [weakref.ref(t) for t in (a, b, c, extra)]
+    grid_fn = resolver.build_grid(
+        "(math.ceil(M / META['BLOCK_M']) * math.ceil(N / META['BLOCK_N']),)",
+        holder,
+        (a, b, c, 1000, 4000, 4090),
+        {"EXTRA": extra, "grid": a, "warmup": b},
+    )
+    del a, b, c, extra
+    check(_all_dead(refs), "grid over sizes releases unreferenced arguments")
+    check(
+        grid_fn({"BLOCK_M": 64, "BLOCK_N": 64}) == (16 * 63,),
+        "size-only grid still evaluates",
+    )
+    # comprehension targets and lambda parameters are not free names, even when
+    # they share a kernel argument's name (lambda defaults are outer reads)
+    a, c = Tensor("torch.float16"), Tensor("torch.float32")
+    refs = [weakref.ref(a), weakref.ref(c)]
+    comp = resolver.build_grid("[a for a in (M, N)]", holder, (a, None, c, 3, 5), {})
+    lam = resolver.build_grid(
+        "((lambda c, k=K, B=META['B']: (c + k) // B)(M),)",
+        holder,
+        (a, None, c, 3, 5, 9),
+        {},
+    )
+    nested_lam = resolver.build_grid(
+        "((lambda c: (c + K) // META['B'])(M),)",
+        holder,
+        (a, None, c, 3, 5, 9),
+        {},
+    )
+    gen_grid = resolver.build_grid(
+        "[*((d + K) // META['B'] for d in (M, N))]",
+        holder,
+        (a, None, c, 3, 5, 9),
+        {},
+    )
+    del a, c
+    check(_all_dead(refs), "comprehension / lambda locals capture nothing")
+    check(comp({}) == (3, 5), f"comprehension grid: {comp({})}")
+    check(lam({"B": 4}) == (3,), f"lambda grid with outer default: {lam({'B': 4})}")
+    check(
+        nested_lam({"B": 4}) == (3,),
+        f"lambda body resolves outer args and META: {nested_lam({'B': 4})}",
+    )
+    check(
+        gen_grid({"B": 4}) == (3, 3),
+        f"generator expression resolves outer args and META: {gen_grid({'B': 4})}",
+    )
+
+    # (b) a referenced argument is kept exactly as long as the grid function
+    x, y = NativeTensor("torch.float32", 3), NativeTensor("torch.float32", 17)
+    x_ref, y_ref = weakref.ref(x), weakref.ref(y)
+    vec = types.SimpleNamespace(arg_names=["x", "y", "n", "BLOCK"])
+    grid_fn = resolver.build_grid("(y.value // META['BLOCK'],)", vec, (x, y, 257), {})
+    del x, y
+    gc.collect()
+    check(x_ref() is None, "unreferenced x released")
+    check(
+        y_ref() is not None and grid_fn({"BLOCK": 4}) == (4,),
+        "referenced y kept alive and evaluated",
+    )
+    del grid_fn
+    check(_all_dead([y_ref]), "referenced y released with the grid function")
+
+    # existing behaviour: precedence, errors, passthrough
+    check(
+        resolver.build_grid("(n,)", vec, (None, None, 5), {"n": 7})({}) == (7,),
+        "keyword arguments shadow positional ones",
+    )
+    check(
+        resolver.build_grid("(n + META['n'],)", vec, (None, None, 5), {})({"n": 1})
+        == (6,),
+        "META is in scope",
+    )
+    shadow = types.SimpleNamespace(arg_names=["math"])
+    check(
+        resolver.build_grid("(math,)", shadow, (11,), {})({}) == (11,),
+        "a kernel argument shadows the math module",
+    )
+    try:
+        resolver.build_grid("(n,", vec, (), {})
+        check(False, "invalid grid expression must raise at build time")
+    except SyntaxError:
+        pass
+    missing = resolver.build_grid("(missing,)", vec, (None, None, 5), {})
+    try:
+        missing({})
+        check(False, "unknown name must raise when evaluated")
+    except NameError:
+        pass
+
+    def callable_grid(meta):
+        return (1,)
+
+    check(resolver.build_grid(callable_grid, vec, (), {}) is callable_grid, "callable")
+    check(resolver.build_grid([2, 3], vec, (), {}) == (2, 3), "list grid")
+    check(resolver.build_grid(None, vec, (), {}) is None, "no grid")
+    try:
+        resolver.build_grid(3, vec, (), {})
+        check(False, "a non-grid type must raise")
+    except TypeError:
+        pass
+
+    # (c) _local_tuner owns seen_tuned_metas and shares the persistent cache
+    fn = JITFunction(mm_kernel, mm_args)
+    configs = [
+        Config({"BLOCK_M": 64, "BLOCK_N": 64, "EVEN_K": True}),
+        Config({"BLOCK_M": 128, "BLOCK_N": 64, "EVEN_K": True}),
+    ]
+    tuner = SeenLibTuner("mm_seen", fn, ["M"], None, configs, [2.0, 1.0])
+    tuner.seen_tuned_metas["previous"] = 1
+    local = resolver._local_tuner(tuner)
+    local.seen_tuned_metas[("key", "grid")] = "timing"
+    check(
+        tuner.seen_tuned_metas == {"previous": 1}
+        and local.seen_tuned_metas == {("key", "grid"): "timing"},
+        "local seen_tuned_metas does not write through to the global tuner",
+    )
+    check(local.cache is tuner.cache, "persistent cache stays shared")
+    tuner.seen_tuned_metas = defaultdict(list)
+    local = resolver._local_tuner(tuner)
+    check(
+        isinstance(local.seen_tuned_metas, defaultdict)
+        and local.seen_tuned_metas is not tuner.seen_tuned_metas
+        and not local.seen_tuned_metas
+        and local.seen_tuned_metas["k"] == [],
+        "a dict subclass is isolated with its type kept",
+    )
+    plain = LibTuner("mm_plain", fn, ["M"], None, configs, [2.0, 1.0])
+    check(
+        not hasattr(resolver._local_tuner(plain), "seen_tuned_metas"),
+        "tuners without seen_tuned_metas get none",
+    )
+    # cleared local LibTuner copies and dead weakref proxies on the heap never
+    # enter LibTuner / NativeAutotuner discovery
+    lingering_local = resolver._local_tuner(plain)
+    resolver._release_local(lingering_local)
+    ephemeral = NativeTensor("torch.float32", 1)
+    dead_proxy = weakref.proxy(ephemeral)
+    del ephemeral
+    discovered = resolver._export.find_tuners(libentry)
+    check(
+        plain in discovered and lingering_local not in discovered,
+        "find_tuners excludes _tuned_resolver_local copies and survives dead weakref.proxy",
+    )
+    del lingering_local, dead_proxy
+    del local
+
+    # (d) a tuner that caches the grid in seen_tuned_metas: after one resolution
+    # neither the tuner copy, the grid nor the inputs survive
+    def spying(copies):
+        real = resolver._local_tuner
+
+        def spy(original):
+            local = real(original)
+            copies.append(weakref.ref(local))
+            return local
+
+        return patch.object(resolver, "_local_tuner", spy)
+
+    tuner = SeenLibTuner("mm_seen", fn, ["M"], None, configs, [2.0, 1.0])
+    a, b, c = Tensor("torch.float16"), Tensor("torch.float16"), Tensor("torch.float32")
+    inputs = [weakref.ref(t) for t in (a, b, c)]
+    copies: List[Any] = []
+    gc.disable()
+    try:
+        with spying(copies):
+            out = resolver.resolve_with_tuner(
+                tuner,
+                libentry,
+                (a, b, c, 1000, 4000, 4090),
+                {},
+                grid="(math.ceil(M / META['BLOCK_M']) * math.ceil(N / META['BLOCK_N']),)",
+            )
+        check(
+            len(copies) == 1 and copies[0]() is None,
+            "LibTuner copy released without waiting for the cyclic GC",
+        )
+    finally:
+        gc.enable()
+    check(
+        "unsupported" not in out and out["kwargs"][0] == ["BLOCK_M", 128],
+        f"LibTuner with seen_tuned_metas resolved: {out}",
+    )
+    check(
+        len(tuner.grid_refs) == 2 and tuner.seen_tuned_metas == {},
+        f"benchmarks ran on the copy; global seen_tuned_metas untouched: "
+        f"{len(tuner.grid_refs)} {tuner.seen_tuned_metas}",
+    )
+    del a, b, c
+    check(_all_dead(copies), "LibTuner copy released")
+    check(_all_dead(tuner.grid_refs), "LibTuner grid function released")
+    check(_all_dead(inputs), "LibTuner inputs released after tuning")
+
+    native = SeenAutotuner(
+        JITFunction(vector_kernel, ["x", "y", "n", "BLOCK"]),
+        ["n"],
+        [Config({"BLOCK": 128}), Config({"BLOCK": 256})],
+        [3.0, 1.0],
+    )
+    x, y = NativeTensor("torch.float32"), NativeTensor("torch.float32", 17)
+    inputs = [weakref.ref(x), weakref.ref(y)]
+    copies = []
+    gc.disable()
+    try:
+        with spying(copies):
+            out = resolver.resolve_with_native_tuner(
+                native, (x, y, 257), {}, grid="(math.ceil(n / META['BLOCK']),)"
+            )
+        check(
+            len(copies) == 1 and copies[0]() is None,
+            "Autotuner copy released without waiting for the cyclic GC",
+        )
+    finally:
+        gc.enable()
+    check(
+        "unsupported" not in out and out.get("kwargs") == [["BLOCK", 256]],
+        f"Autotuner with seen_tuned_metas resolved: {out}",
+    )
+    check(
+        len(native.grid_refs) == 2
+        and native.seen_tuned_metas == {}
+        and native.nargs is None,
+        "global Autotuner keeps no per-call state",
+    )
+    del x, y
+    check(_all_dead(copies), "Autotuner copy released")
+    check(_all_dead(native.grid_refs), "Autotuner grid function released")
+    check(_all_dead(inputs), "Autotuner inputs released after tuning")
 
 
 if __name__ == "__main__":

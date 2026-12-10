@@ -5,6 +5,7 @@ Usage: native_tuner.py <scripts dir> python
        native_tuner.py <scripts dir> bridge <dir of tuned_runtime_probe>
 """
 
+import gc
 import importlib
 import inspect
 import json
@@ -12,6 +13,7 @@ import os
 import sys
 import tempfile
 import types
+import weakref
 from pathlib import Path
 from unittest.mock import patch
 
@@ -411,9 +413,9 @@ elif mode == "bridge":
     duplicate = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = duplicate
     spec.loader.exec_module(duplicate)
-    duplicate.native_vector_kernel.cache[
-        (n + 2, *f32)
-    ] = k.native_vector_kernel.best_config
+    duplicate.native_vector_kernel.cache[(n + 2, *f32)] = (
+        k.native_vector_kernel.best_config
+    )
     transient = resolver._local_tuner(k.native_vector_kernel)
     table = resolver.export_native_table(table_path, "native_kernels", backend="CUDA")
     probe.load_table(table_path)
@@ -423,6 +425,42 @@ elif mode == "bridge":
         and transient not in resolver.native_tuners()
         and probe.find_native("native_vector_kernel", path, n, f32) == cfg
         and probe.find_native("native_vector_kernel", path, n + 2, f32) == cfg,
+    )
+    del transient
+    # Multiple cold bridge resolutions must release benchmark copies and caller
+    # tensors even when the tuner carries a seen_tuned_metas dict.
+    k.native_vector_kernel.seen_tuned_metas = {}
+    gc.collect()
+    torch.cuda.synchronize()
+    vram_before = torch.cuda.memory_allocated()
+    vram_refs = []
+    for cold_n in (32771, 65539, 131075):
+        vx, vy = tensors(cold_n)
+        vram_refs.extend([weakref.ref(vx), weakref.ref(vy)])
+        vcfg = probe.resolve_native(
+            "native_vector_kernel",
+            path,
+            vx,
+            vy,
+            cold_n,
+            f32,
+            "",
+            grid_expr,
+            False,
+            stream.cuda_stream,
+        )
+        assert vcfg, cold_n
+        del vx, vy
+    gc.collect()
+    torch.cuda.synchronize()
+    vram_after = torch.cuda.memory_allocated()
+    check(
+        "bridge_vram_released",
+        vram_after == vram_before
+        and all(ref() is None for ref in vram_refs)
+        and k.native_vector_kernel.seen_tuned_metas == {},
+        vram_before=vram_before,
+        vram_after=vram_after,
     )
 else:
     raise ValueError(mode)

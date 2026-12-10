@@ -35,6 +35,7 @@ import json
 import os
 import pkgutil
 import sys
+import warnings
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -142,9 +143,11 @@ def dedupe_tuners(tuners: List[Any], package_name: str) -> List[Any]:
     for tuner in tuners:
         identity = kernel_identity(tuner)
         key = (
-            os.path.realpath(identity["source_path"])
-            if identity["source_path"]
-            else "",
+            (
+                os.path.realpath(identity["source_path"])
+                if identity["source_path"]
+                else ""
+            ),
             identity["kernel_id"],
         )
         if key not in groups:
@@ -160,10 +163,26 @@ def dedupe_tuners(tuners: List[Any], package_name: str) -> List[Any]:
     return result
 
 
+def _safe_isinstance(obj: Any, cls: Any) -> bool:
+    """isinstance() against arbitrary gc.get_objects() entries (dead weakref
+    proxies raise ReferenceError when touched)."""
+    try:
+        return isinstance(obj, cls)
+    except Exception:  # noqa: BLE001 - arbitrary live heap objects
+        return False
+
+
 def find_tuners(libentry_module) -> List[Any]:
     """Every live LibTuner instance, in a stable order."""
     tuner_cls = getattr(libentry_module, "LibTuner")
-    tuners = [obj for obj in gc.get_objects() if isinstance(obj, tuner_cls)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        tuners = [
+            obj
+            for obj in gc.get_objects()
+            if _safe_isinstance(obj, tuner_cls)
+            and not getattr(obj, "_tuned_resolver_local", False)
+        ]
     tuners.sort(key=lambda t: (getattr(t, "__name__", ""), id(t)))
     return tuners
 

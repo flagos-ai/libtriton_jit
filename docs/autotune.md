@@ -192,8 +192,11 @@ and the final business launch are separate steps.
 No resolver or a declared unsupported case returns no configuration. Without
 `grid`, an untuned key is unsupported; cached selections remain usable. Grid
 expressions have kernel arguments, `META`, `triton` and `math` in scope, without
-Python builtins. Other errors propagate to callers. Frozen/captured cold misses
-are rejected before the callback runs.
+Python builtins. `build_grid` captures only the names the expression reads
+(comprehension targets and lambda parameters excluded), so a grid over `M`/`N`
+does not keep tensor arguments alive; `triton` is imported only when named.
+Other errors propagate to callers. Frozen/captured cold misses are rejected
+before the callback runs.
 
 ### Concurrency and benchmark isolation
 
@@ -210,6 +213,11 @@ are rejected before the callback runs.
   stride, offset and aliases across args/kwargs. Local tuner state and built-in
   reset/restore hooks use those copies. Persistent caches and JIT objects remain
   shared. The final business launch uses the caller's original arguments.
+- Each resolution's tuner copy gets its own empty `seen_tuned_metas` (temporary
+  timing state some Triton/FlagTree tuners key by the grid function), so nothing
+  is written into the global tuner's. The copy's state is dropped when selection
+  returns, releasing benchmark copies, the grid and its captured arguments
+  without waiting for the cyclic GC.
 - `TRITON_JIT_BENCH_MAX_BYTES` bounds copied storage (default 1 GiB). Unsupported
   layouts, quantized/special views and custom launch hooks are rejected. The
   implementation does not promise arbitrary third-party hook/policy safety.

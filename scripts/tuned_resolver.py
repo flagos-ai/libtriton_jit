@@ -38,6 +38,7 @@ native call. Unsupported cases return a reason; errors propagate.
 
 from __future__ import annotations
 
+import ast
 import copy
 import gc
 import json
@@ -169,8 +170,10 @@ def native_tuners(
         tuners = [
             obj
             for obj in gc.get_objects()
-            if isinstance(obj, autotuner)
-            and not (libtuner_cls is not None and isinstance(obj, libtuner_cls))
+            if _export._safe_isinstance(obj, autotuner)
+            and not (
+                libtuner_cls is not None and _export._safe_isinstance(obj, libtuner_cls)
+            )
             and not getattr(obj, "_tuned_resolver_local", False)
         ]
     if package_name is not None:
@@ -263,6 +266,79 @@ def find_tuner(
     return matches[0]
 
 
+class _FreeNames(ast.NodeVisitor):
+    """Names an expression reads from its enclosing scope.
+
+    Only ``ast.Name`` loads count. Lambda parameters and comprehension targets
+    are local to their own scope and are skipped inside it; lambda defaults and
+    a comprehension's first iterable are evaluated outside it, as in Python.
+    The result may over-approximate (e.g. a walrus target read later), never
+    under-approximate, so capturing exactly these names is always sufficient.
+    """
+
+    def __init__(self) -> None:
+        self.names: set = set()
+        self._local: List[set] = []
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, ast.Load) and not any(
+            node.id in scope for scope in self._local
+        ):
+            self.names.add(node.id)
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        arguments = node.args
+        for default in [*arguments.defaults, *arguments.kw_defaults]:
+            if default is not None:
+                self.visit(default)
+        params = [
+            *getattr(arguments, "posonlyargs", []),
+            *arguments.args,
+            *arguments.kwonlyargs,
+            *(a for a in (arguments.vararg, arguments.kwarg) if a is not None),
+        ]
+        self._local.append({param.arg for param in params})
+        self.visit(node.body)
+        self._local.pop()
+
+    def _comprehension(self, node: Any, *results: ast.AST) -> None:
+        generators = node.generators
+        self.visit(generators[0].iter)  # evaluated in the enclosing scope
+        bound: set = set()
+        self._local.append(bound)
+        for index, generator in enumerate(generators):
+            if index:
+                self.visit(generator.iter)
+            bound.update(
+                target.id
+                for target in ast.walk(generator.target)
+                if isinstance(target, ast.Name)
+            )
+            for condition in generator.ifs:
+                self.visit(condition)
+        for result in results:
+            self.visit(result)
+        self._local.pop()
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        self._comprehension(node, node.elt)
+
+    def visit_SetComp(self, node: ast.SetComp) -> None:
+        self._comprehension(node, node.elt)
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        self._comprehension(node, node.elt)
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._comprehension(node, node.key, node.value)
+
+
+def _free_names(tree: ast.AST) -> set:
+    visitor = _FreeNames()
+    visitor.visit(tree)
+    return visitor.names
+
+
 def build_grid(
     grid: Any, tuner: Any, args: Sequence[Any], kwargs: Dict[str, Any]
 ) -> Any:
@@ -272,27 +348,39 @@ def build_grid(
     expression string evaluated with the kernel's argument names, `META`
     (the candidate config's kwargs), `triton` and `math` in scope, e.g.
     ``"(triton.cdiv(M, META['BLOCK_M']) * triton.cdiv(N, META['BLOCK_N']),)"``.
+
+    The returned function keeps only the arguments the expression names: a
+    grid over sizes never pins the kernel's tensors (tuners may cache the grid
+    function, see _local_tuner).
     """
     if grid is None or callable(grid):
         return grid
     if isinstance(grid, (tuple, list)):
         return tuple(grid)
     if isinstance(grid, str):
-        scope: Dict[str, Any] = {"math": math}
-        try:
-            initialize_backend()
-            import triton
+        tree = ast.parse(grid, "<tuned_resolver grid>", mode="eval")
+        code = compile(tree, "<tuned_resolver grid>", "eval")
+        names = _free_names(tree)
+        scope: Dict[str, Any] = {}
+        if "math" in names:
+            scope["math"] = math
+        if "triton" in names:
+            try:
+                initialize_backend()
+                import triton
 
-            scope["triton"] = triton
-        except ImportError:  # the expression may not need it
-            pass
-        scope.update(dict(zip(getattr(tuner, "arg_names", []), args)))
-        scope.update({k: v for k, v in kwargs.items() if k not in ("grid", "warmup")})
-        code = compile(grid, "<tuned_resolver grid>", "eval")
+                scope["triton"] = triton
+            except ImportError:  # reported as a NameError if evaluated
+                pass
+        # Same precedence as before: kernel arguments shadow the modules,
+        # keyword arguments shadow positional ones, META shadows everything.
+        named = dict(zip(getattr(tuner, "arg_names", None) or [], args))
+        named.update((k, v) for k, v in kwargs.items() if k not in ("grid", "warmup"))
+        scope.update((k, v) for k, v in named.items() if k in names)
 
         def grid_fn(META):
             result = eval(
-                code, {"__builtins__": {}}, {**scope, "META": META}
+                code, {"__builtins__": {}, **scope, "META": META}
             )  # noqa: S307 - caller-supplied expression
             return (
                 tuple(result) if isinstance(result, (tuple, list)) else (int(result),)
@@ -354,12 +442,24 @@ def _local_tuner(tuner):
     In particular, ordinary Python run() can continue using the original nargs.
     Triton's built-in reset/restore closures capture the original self, so they
     are rebuilt here against this invocation's state.
+
+    ``seen_tuned_metas`` (kept by some Triton/FlagTree Autotuner and LibTuner
+    versions) is per-benchmark timing state whose keys can hold the launch
+    grid function. A shallow copy would share it with the global tuner and pin
+    the grid, and through it the call's arguments, for the life of the process,
+    so each invocation gets an empty dict of its own. ``cache`` and the other
+    persistent caches stay shared.
     """
     reason = _tuner_hook_reason(tuner)
     if reason is not None:
         raise _UnsupportedBenchmark(reason)
     local = copy.copy(tuner)
     local._tuned_resolver_local = True
+    seen = getattr(tuner, "seen_tuned_metas", None)
+    if isinstance(seen, dict):
+        fresh = copy.copy(seen)  # keeps a dict subclass (defaultdict factory)
+        fresh.clear()
+        local.seen_tuned_metas = fresh
     for name, value in vars(tuner).items():
         if isinstance(value, types.MethodType) and value.__self__ is tuner:
             setattr(local, name, types.MethodType(value.__func__, local))
@@ -392,6 +492,21 @@ def _local_tuner(tuner):
 
         local.pre_hook, local.post_hook = pre_hook, post_hook
     return local
+
+
+def _release_local(local: Any) -> None:
+    """Drop a finished invocation's state.
+
+    The local tuner refers to itself through rebound methods and the adapter's
+    closures, so without this it would wait for the cyclic GC while holding
+    benchmark copies, grid functions and timing state. Only the copy's own
+    attribute bindings go; the shared caches they pointed to are untouched.
+    """
+    state = getattr(local, "__dict__", None)
+    if state is not None:
+        state.clear()
+        # keep it out of native_tuners() discovery should a reference linger
+        state["_tuned_resolver_local"] = True
 
 
 def _argument_cloner():
@@ -526,10 +641,10 @@ def _select_config(
                 if original.all_kwargs() == cached_kwargs:
                     config = original
                     break
-        tuner.best_config = config
         return config, config_key
     finally:
-        tuner.nargs = None
+        # nargs, bench copies, the grid and seen_tuned_metas die with the copy
+        _release_local(tuner)
 
 
 # --------------------------------------------------------------------------
@@ -654,6 +769,25 @@ def _select_native_config(
     launch is intercepted. A benchmark without a grid raises _NeedsGrid.
     """
     local = _local_tuner(tuner)
+    try:
+        return _run_native_selection(
+            tuner, local, keys, args, kwargs, launch_kwargs, clone_tensors
+        )
+    finally:
+        # run()'s nargs, the grid, intercepted fn and seen_tuned_metas die with
+        # the copy instead of waiting for the cyclic GC
+        _release_local(local)
+
+
+def _run_native_selection(
+    tuner: Any,
+    local: Any,
+    keys: Sequence[str],
+    args: Sequence[Any],
+    kwargs: Dict[str, Any],
+    launch_kwargs: Optional[Dict[str, Any]],
+    clone_tensors: bool,
+) -> Tuple[Any, Tuple[Any, ...]]:
     configs = list(local.configs)
     canonical = _canonical_native_key(tuner, keys, args, kwargs)
     if len(configs) <= 1:
