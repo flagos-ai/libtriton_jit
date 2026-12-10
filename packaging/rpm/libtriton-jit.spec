@@ -8,7 +8,7 @@
 
 # CUDA and PyTorch are supplied by the selected vendor environment, not the
 # RPM database. Keep automatic requirements for distro libraries and Python.
-%global __requires_exclude ^(libcuda[.]so[.]1|libtorch(_cpu|_cuda)?[.]so|libc10[.]so)[(][)][(]64bit[)]$
+%global __requires_exclude ^(libcuda[.]so[.]1|libcudart[.]so[.][0-9]+|libtorch(_cpu|_cuda|_python)?[.]so|libc10(_cuda)?[.]so)[(][)][(]64bit[)]$
 
 Name:           libtriton-jit-%{vendor_flavor}
 Version:        0.1.0
