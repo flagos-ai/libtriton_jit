@@ -374,7 +374,9 @@ const char* torch_dtype_name(std::string_view triton_dtype) noexcept {
 
 BackendFingerprint detect_backend_fingerprint(int device_index) {
   BackendFingerprint fp;
-#ifdef BACKEND_NAME
+#if defined(TRITON_JIT_BACKEND_ID)
+  fp.backend = TRITON_JIT_BACKEND_ID;
+#elif defined(BACKEND_NAME)
   fp.backend = BACKEND_NAME;
 #endif
   if (const char* forced = std::getenv("TRITON_JIT_TUNED_DEVICE_NAME");
@@ -520,11 +522,15 @@ const TunedConfig* TunedKernelTable::find(TuneKeyView key) const noexcept {
 // ----------------------------------------------------------------------------
 // TunedTable
 
+struct TunedTable::KernelSlot {
+  explicit KernelSlot(const TunedKernelTable* initial) : table(initial) {
+  }
+  std::atomic<const TunedKernelTable*> table;
+};
+
 struct TunedTable::Snapshot {
-  using KernelMap = std::unordered_map<std::string,
-                                       std::shared_ptr<const TunedKernelTable>,
-                                       TransparentStringHash,
-                                       std::equal_to<>>;
+  using KernelMap =
+      std::unordered_map<std::string, std::shared_ptr<KernelSlot>, TransparentStringHash, std::equal_to<>>;
   std::vector<KernelMap> devices;  // indexed by device_index
 };
 
@@ -720,14 +726,12 @@ TunedTable::LoadReport TunedTable::load(const std::filesystem::path& path,
     loaded.push_back(std::move(table));
   }
 
-  for (auto& table : loaded) {
-    publish(device_index, table);
-  }
+  publish_batch(device_index, std::move(loaded));
 
   LoadReport report;
   report.path = path.string();
   report.table_fingerprint = table_fp;
-  report.kernels = loaded.size();
+  report.kernels = identities.size();
   report.entries = total_entries;
   log_info("loaded " + path.string() + " for device " + std::to_string(device_index) + ": " +
            std::to_string(report.kernels) + " kernels, " + std::to_string(report.entries) +
@@ -735,15 +739,12 @@ TunedTable::LoadReport TunedTable::load(const std::filesystem::path& path,
   return report;
 }
 
-// Copy-on-write of the snapshot so readers never see a partial table. The
-// previous snapshot is retired into history_, not freed, so a reader that
-// loaded the old pointer a moment ago is still on valid memory.
-void TunedTable::publish(int device_index, std::shared_ptr<const TunedKernelTable> table) {
+// Copy-on-write of the snapshot so readers never see a partial load(). The
+// previous snapshot and table generations are retired into history_/tables_,
+// not freed, so a reader that loaded an older pointer is still on valid memory.
+void TunedTable::publish_batch(int device_index,
+                               std::vector<std::shared_ptr<const TunedKernelTable>> tables) {
   std::lock_guard<std::mutex> lock(load_mu_);
-  publish_locked(device_index, std::move(table));
-}
-
-void TunedTable::publish_locked(int device_index, std::shared_ptr<const TunedKernelTable> table) {
   const Snapshot* current = snap_.load(std::memory_order_acquire);
   auto next = std::make_unique<Snapshot>();
   if (current != nullptr) {
@@ -752,7 +753,40 @@ void TunedTable::publish_locked(int device_index, std::shared_ptr<const TunedKer
   if (next->devices.size() <= static_cast<size_t>(device_index)) {
     next->devices.resize(static_cast<size_t>(device_index) + 1);
   }
-  next->devices[static_cast<size_t>(device_index)][table->storage_id_] = std::move(table);
+  auto& map = next->devices[static_cast<size_t>(device_index)];
+  for (auto& table : tables) {
+    const TunedKernelTable* raw = table.get();
+    std::string id = table->storage_id_;
+    tables_.push_back(std::move(table));
+    map[std::move(id)] = std::make_shared<KernelSlot>(raw);
+  }
+  const Snapshot* published = next.get();
+  history_.push_back(std::move(next));
+  snap_.store(published, std::memory_order_release);
+}
+
+void TunedTable::publish_locked(int device_index, std::shared_ptr<const TunedKernelTable> table) {
+  const TunedKernelTable* raw = table.get();
+  const std::string id = table->storage_id_;
+  tables_.push_back(std::move(table));
+  const Snapshot* current = snap_.load(std::memory_order_acquire);
+  if (current != nullptr && static_cast<size_t>(device_index) < current->devices.size()) {
+    const auto& map = current->devices[static_cast<size_t>(device_index)];
+    if (auto it = map.find(id); it != map.end()) {
+      // Online update for an already-indexed kernel: update its slot in place
+      // without cloning the Snapshot's per-device KernelMap.
+      it->second->table.store(raw, std::memory_order_release);
+      return;
+    }
+  }
+  auto next = std::make_unique<Snapshot>();
+  if (current != nullptr) {
+    next->devices = current->devices;
+  }
+  if (next->devices.size() <= static_cast<size_t>(device_index)) {
+    next->devices.resize(static_cast<size_t>(device_index) + 1);
+  }
+  next->devices[static_cast<size_t>(device_index)][id] = std::make_shared<KernelSlot>(raw);
   const Snapshot* published = next.get();
   history_.push_back(std::move(next));
   snap_.store(published, std::memory_order_release);
@@ -793,7 +827,7 @@ const TunedKernelTable* TunedTable::kernel(std::string_view kernel_id, int devic
   }
   const auto& kernels = snap->devices[static_cast<size_t>(device_index)];
   const auto it = kernels.find(kernel_id);
-  return it == kernels.end() ? nullptr : it->second.get();
+  return it == kernels.end() ? nullptr : it->second->table.load(std::memory_order_acquire);
 }
 
 const TunedConfig* TunedTable::find(std::string_view kernel_id,
@@ -809,8 +843,10 @@ std::vector<TunedKernelInfo> TunedTable::kernels(int device_index) const {
   if (snap == nullptr || device_index < 0 || static_cast<size_t>(device_index) >= snap->devices.size()) {
     return result;
   }
-  for (const auto& [id, table] : snap->devices[static_cast<size_t>(device_index)]) {
-    result.push_back(table->info());
+  for (const auto& [id, slot] : snap->devices[static_cast<size_t>(device_index)]) {
+    if (const auto* table = slot->table.load(std::memory_order_acquire)) {
+      result.push_back(table->info());
+    }
   }
   return result;
 }
@@ -819,6 +855,7 @@ void TunedTable::clear() {
   std::lock_guard<std::mutex> lock(load_mu_);
   snap_.store(nullptr, std::memory_order_release);
   history_.clear();
+  tables_.clear();
 }
 
 // ----------------------------------------------------------------------------
@@ -868,13 +905,14 @@ const TunedConfig* TunedTable::insert_resolved(std::string_view kernel_id,
   auto table = std::make_shared<TunedKernelTable>();
   table->storage_id_ = storage_id;
   const auto* snapshot = snap_.load(std::memory_order_acquire);
-  std::shared_ptr<const TunedKernelTable> current;
+  const TunedKernelTable* current = nullptr;
   if (snapshot && static_cast<size_t>(device_index) < snapshot->devices.size()) {
     const auto& map = snapshot->devices[device_index];
-    auto it = map.find(storage_id);
-    if (it != map.end()) current = it->second;
+    if (auto it = map.find(storage_id); it != map.end()) {
+      current = it->second->table.load(std::memory_order_acquire);
+    }
   }
-  if (current) {
+  if (current && current->info_.entry_count > 0) {
     if (current->info_.key_columns != resolved.key_columns || current->info_.ndtype_keys != raw_key.ndtypes) {
       throw std::runtime_error("tuned resolver for '" + std::string(kernel_id) +
                                "' disagrees with the bound key schema");
@@ -883,6 +921,17 @@ const TunedConfig* TunedTable::insert_resolved(std::string_view kernel_id,
     table->info_ = current->info_;
     table->online_ = current->online_;
     table->offline_ = current->online_ ? current->offline_ : current;
+  } else if (current) {
+    // Zero-entry or unsupported offline stub: dtype width was not bound by any
+    // offline row; keep provenance metadata and adopt the resolved schema.
+    if (current->info_.unsupported.empty() && !current->info_.key_columns.empty() &&
+        current->info_.key_columns != resolved.key_columns) {
+      throw std::runtime_error("tuned resolver for '" + std::string(kernel_id) +
+                               "' disagrees with the bound key schema");
+    }
+    table->info_ = current->info_;
+    table->info_.key_columns = resolved.key_columns;
+    table->info_.ndtype_keys = raw_key.ndtypes;
   } else {
     table->info_.kernel_id = kernel_id;
     table->info_.cache_namespace = resolved.cache_namespace;
@@ -941,12 +990,22 @@ const TunedConfig* TunedTable::resolve(
 
   std::vector<int64_t> normalized;
   TuneKeyView flight_key = key;
-  if (auto* bound = kernel(storage_id, device_index)) {
-    if (bound->info().key_columns.size() != key.ndims || bound->info().ndtype_keys != key.ndtypes)
-      throw std::runtime_error("tuned resolve: key schema mismatch");
-    for (size_t i = 0; i < key.ndims; ++i)
-      normalized.push_back(normalize_dim(bound->info().key_columns[i].second, key.dims[i]));
-    flight_key.dims = normalized.data();
+  if (const auto* bound = kernel(storage_id, device_index)) {
+    const auto& info = bound->info();
+    if (info.entry_count > 0) {
+      if (info.key_columns.size() != key.ndims || info.ndtype_keys != key.ndtypes)
+        throw std::runtime_error("tuned resolve: key schema mismatch");
+      for (size_t i = 0; i < key.ndims; ++i)
+        normalized.push_back(normalize_dim(info.key_columns[i].second, key.dims[i]));
+      flight_key.dims = normalized.data();
+    } else if (info.unsupported.empty() && !info.key_columns.empty()) {
+      // Zero-entry offline stub: key_columns are known, ndtype_keys is not bound yet.
+      if (info.key_columns.size() != key.ndims)
+        throw std::runtime_error("tuned resolve: key schema mismatch");
+      for (size_t i = 0; i < key.ndims; ++i)
+        normalized.push_back(normalize_dim(info.key_columns[i].second, key.dims[i]));
+      flight_key.dims = normalized.data();
+    }
   }
   const std::string token = inflight_key(storage_id, device_index, flight_key);
   std::shared_future<const TunedConfig*> future;

@@ -92,6 +92,7 @@ else()
     set(TRITON_BACKEND_NAME "${BACKEND}")
 endif()
 add_compile_definitions(BACKEND_NAME="${TRITON_BACKEND_NAME}")
+add_compile_definitions(TRITON_JIT_BACKEND_ID="${BACKEND}")
 
 # ==============================================================================
 # Project-wide Settings

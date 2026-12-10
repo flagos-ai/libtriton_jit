@@ -165,7 +165,7 @@ class TunedKernelTable {
   std::string storage_id_;
   struct OnlineStorage;
   std::shared_ptr<OnlineStorage> online_;
-  std::shared_ptr<const TunedKernelTable> offline_;
+  const TunedKernelTable* offline_ = nullptr;
   void build_index();
   uint64_t hash_key(const int64_t* dims, const char* const* dtypes) const noexcept;
 };
@@ -261,17 +261,19 @@ class TunedTable {
 
  private:
   TunedTable() = default;
+  struct KernelSlot;
   struct Snapshot;
   // Published snapshot; readers take one acquire load and never touch a
-  // refcount. Retired snapshots are kept in `history_` (they are a handful of
-  // maps) so pointers handed out earlier stay valid. Entries are shared, not copied.
+  // refcount. Retired snapshots and table generations are kept until clear()
+  // so pointers handed out earlier stay valid. Entries are shared, not copied.
   std::atomic<const Snapshot*> snap_ {nullptr};
   std::vector<std::unique_ptr<const Snapshot>> history_;
+  std::vector<std::shared_ptr<const TunedKernelTable>> tables_;
   mutable std::mutex load_mu_;
 
-  // Publishes `table` for (kernel_id, device_index), replacing an existing
-  // one. Caller must not hold load_mu_.
-  void publish(int device_index, std::shared_ptr<const TunedKernelTable> table);
+  // Publishes `tables` atomically for `device_index`, replacing same-named
+  // tables loaded earlier. Caller must not hold load_mu_.
+  void publish_batch(int device_index, std::vector<std::shared_ptr<const TunedKernelTable>> tables);
   void publish_locked(int device_index, std::shared_ptr<const TunedKernelTable> table);
   const TunedConfig* insert_resolved(std::string_view kernel_id,
                                      std::string_view storage_id,

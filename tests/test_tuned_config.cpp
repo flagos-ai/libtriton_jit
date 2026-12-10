@@ -275,15 +275,20 @@ void test_fingerprint_rules() {
   CHECK(table.load(kFixture, 0, unknown_device).kernels == 3);  // accepted with a warning
   table.clear();
   CHECK_THROWS(table.load(kFixture, -1, h800()), "negative device index");
-  // detection: only the backend name is checked, the device name is forced.
+  // detection: backend must be the canonical CMake BACKEND ID (e.g. "MUSA", never "mtgpu"),
+  // and loading a table stamped with that detected backend must succeed on every platform.
   setenv("TRITON_JIT_TUNED_DEVICE_NAME", "NVIDIA H800", 1);
   const auto detected = triton_jit::detect_backend_fingerprint(0);
   CHECK(detected.device_name == "NVIDIA H800");
+  CHECK(!detected.backend.empty() && detected.backend != "mtgpu");
+  const auto detected_table = write_temp(
+      "detected_backend",
+      std::string(R"({"format_version":1,"fingerprint":{"backend":")") + detected.backend +
+          R"(","device_name":"NVIDIA H800"},"kernels":[{"kernel_id":"det_k","key_columns":[],"dtype_keys":0,"entries":[]}]})");
+  CHECK(table.load(detected_table, 0).kernels == 1);
+  table.clear();
   if (detected.backend == "CUDA") {
     CHECK(table.load(kFixture, 0).kernels == 3);
-  } else {
-    std::cerr << "note: build backend is '" << detected.backend << "', skipping detection-based load"
-              << std::endl;
   }
   unsetenv("TRITON_JIT_TUNED_DEVICE_NAME");
 }
@@ -608,6 +613,40 @@ void test_resolver() {
     mismatch = std::string(error.what()).find("key") != std::string::npos;
   }
   CHECK(mismatch);
+
+  // An offline-unsupported kernel (softmax_kernel: unsupported="...", key_columns=[],
+  // dtype_keys=0, entries=[]) must not throw key schema mismatch on resolve():
+  // a declining resolver yields nullptr (clean fallback); an accepting resolver upgrades it.
+  decline.store(true);
+  CHECK(table.resolve("softmax_kernel", 0, TuneKeyView {dims, 2, fp32, 1}, &calls) == nullptr);
+  decline.store(false);
+  const auto* upgraded_unsup = table.resolve("softmax_kernel", 0, TuneKeyView {dims, 2, fp32, 1}, &calls);
+  CHECK(upgraded_unsup != nullptr && upgraded_unsup->get_i64("BLOCK", -1) == 2000);
+  const auto* unsup_handle = table.kernel("softmax_kernel", 0);
+  CHECK(unsup_handle != nullptr && unsup_handle->info().unsupported.empty() &&
+        unsup_handle->info().entry_count == 1 && unsup_handle->info().ndtype_keys == 1);
+
+  // A zero-entry supported offline stub (key_columns exported, dtype_keys=0, entries=[])
+  // upgrades cleanly when resolved with tensor dtypes, while still rejecting wrong ndims
+  // or conflicting key strategies.
+  const auto zero_stub = write_temp(
+      "zero_stub",
+      R"({"format_version":1,"fingerprint":{"backend":"CUDA","device_name":"NVIDIA H800"},"kernels":[
+        {"kernel_id":"empty_log","op_name":"empty_op","key_columns":[{"name":"m","strategy":"log"},{"name":"n","strategy":"log"}],"dtype_keys":0,"entries":[]},
+        {"kernel_id":"empty_default","key_columns":[{"name":"m","strategy":"default"},{"name":"n","strategy":"default"}],"dtype_keys":0,"entries":[]}
+      ]})");
+  table.load(zero_stub, 0, h800());
+  CHECK_THROWS(table.resolve("empty_log", 0, TuneKeyView {one_dim, 1, fp32, 1}, &calls),
+               "key schema mismatch");
+  CHECK_THROWS(table.resolve("empty_default", 0, TuneKeyView {dims, 2, fp32, 1}, &calls),
+               "disagrees with the bound key schema");
+  const auto* upgraded_zero = table.resolve("empty_log", 0, TuneKeyView {dims, 2, fp32, 1}, &calls);
+  CHECK(upgraded_zero != nullptr && upgraded_zero->get_i64("BLOCK", -1) == 2000);
+  const auto* zero_handle = table.kernel("empty_log", 0);
+  CHECK(zero_handle != nullptr && zero_handle->info().op_name == "empty_op" &&
+        zero_handle->info().entry_count == 1 && zero_handle->info().ndtype_keys == 1);
+  CHECK(table.find("empty_log", 0, TuneKeyView {same_bucket, 2, fp32, 1}) == upgraded_zero);
+
   table.set_resolver(nullptr);
 }
 
