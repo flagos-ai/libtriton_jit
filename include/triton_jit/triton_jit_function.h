@@ -327,7 +327,7 @@ struct ArgHandle {
       this->buf.push_arg(item);
 #else
       specialization = spec(item);
-      if (specialization != ":1") {
+      if (std::string_view(specialization) != ":1") {
         this->buf.push_arg(item);
       }
 #endif

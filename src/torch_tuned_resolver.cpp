@@ -178,10 +178,17 @@ namespace torch_resolver {
 #endif
         py::module_ sys = py::module_::import("sys");
         py::list path = sys.attr("path");
-        if (!opts->extra_sys_path.empty()) {
-          path.insert(0, opts->extra_sys_path);
-        }
-        path.insert(0, get_script_dir().string());
+        auto prepend_once = [&](const std::string& dir) {
+          if (dir.empty()) {
+            return;
+          }
+          py::str entry(dir);
+          if (!path.contains(entry)) {
+            path.insert(0, entry);
+          }
+        };
+        prepend_once(opts->extra_sys_path);
+        prepend_once(get_script_dir().string());
         py::module_ mod = py::module_::import(opts->module.c_str());
         py::list args;
         for (const auto& value : resolve_args->args) {

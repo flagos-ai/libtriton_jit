@@ -17,7 +17,7 @@ import types
 attempts = []
 class MissingAccelerators(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split(".")[0] in {"torch", "torch_npu", "triton"}:
+        if fullname.split(".")[0] in {"torch", "torch_npu", "torch_musa", "triton"}:
             attempts.append(fullname)
             raise ModuleNotFoundError("blocked optional dependency: " + fullname, name=fullname)
 
@@ -42,17 +42,21 @@ assert "num_warps" in exporter.triton_config_fields()
 assert resolver._native_autotuner_class() is None
 fp = exporter.detect_fingerprint("NPU", "ascend", 0, "offline-device")
 assert fp["device_name"] == "offline-device"
-# Actual kernel discovery must still report a missing required backend.
+# Actual kernel discovery must trigger initialize_backend(); on NPU a missing
+# torch/torch_npu is fatal, while MTGPU falls back gracefully for CPU tests.
 try:
     exporter.import_package_tree("not_a_real_kernel_package")
 except ModuleNotFoundError as error:
-    assert error.name == "torch", error
+    assert "torch" in attempts, attempts
+    expected = "torch" if os.environ.get("TRITON_JIT_BACKEND", "").upper() == "NPU" else "not_a_real_kernel_package"
+    assert error.name == expected, error
 else:
-    raise AssertionError("kernel discovery swallowed a required backend failure")
+    raise AssertionError("kernel discovery swallowed a missing package failure")
 print("offline imports, --help, helpers, and required dependency errors passed")
 """
-subprocess.run(
-    [sys.executable, "-S", "-c", code, scripts],
-    env={**os.environ, "TRITON_JIT_BACKEND": "NPU"},
-    check=True,
-)
+for backend_env in ("NPU", "mtgpu"):
+    subprocess.run(
+        [sys.executable, "-S", "-c", code, scripts],
+        env={**os.environ, "TRITON_JIT_BACKEND": backend_env},
+        check=True,
+    )

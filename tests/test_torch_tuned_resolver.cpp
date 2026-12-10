@@ -31,6 +31,8 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "triton_jit/freeze.h"
 
@@ -75,6 +77,24 @@ int main() {
 
   const int64_t dims[] = {1000, 4000};
   const char* dtypes[] = {"torch.float16", "torch.bfloat16"};
+  // Cold embedded initialization from multiple C++ threads: the initializing
+  // thread must not keep the GIL pinned after returning to C++.
+  {
+    std::vector<std::thread> workers;
+    std::vector<const triton_jit::TunedConfig*> mt_results(4, nullptr);
+    for (int t = 0; t < 4; ++t) {
+      workers.emplace_back([&, t] {
+        const std::string name = "mt_kernel_" + std::to_string(t);
+        mt_results[t] = table.resolve(name, 0, TuneKeyView {dims, 2, dtypes, 2}, &ctx);
+      });
+    }
+    for (auto& worker : workers) {
+      worker.join();
+    }
+    for (int t = 0; t < 4; ++t) {
+      EXPECT(mt_results[t] != nullptr && mt_results[t]->get_i64("BLOCK_M", -1) == 64);
+    }
+  }
   // the fake module echoes what it received into the config it returns
   const auto* cfg = table.resolve("mm_kernel", 0, TuneKeyView {dims, 2, dtypes, 2}, &ctx);
   EXPECT(cfg != nullptr);

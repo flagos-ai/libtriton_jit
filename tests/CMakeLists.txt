@@ -96,6 +96,7 @@ if(TRITON_JIT_BUILD_TORCH_RESOLVER)
         PRIVATE TRITON_JIT_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
     add_test(NAME torch_tuned_resolver_cpp COMMAND test_torch_tuned_resolver)
+    set_tests_properties(torch_tuned_resolver_cpp PROPERTIES TIMEOUT 30)
 endif()
 
 add_executable(test_tuned_safety test_tuned_safety.cpp)
