@@ -219,15 +219,34 @@ def unwrap_to_jit_function(fn: Any) -> Tuple[Any, List[Any]]:
     return current, wrappers
 
 
+_SOURCE_HASH_CACHE: Dict[str, Tuple[int, int, str]] = {}
+
+
+def _file_sha256(source_path: str) -> str:
+    try:
+        st = os.stat(source_path)
+    except OSError:
+        return ""
+    if not os.path.isfile(source_path):
+        return ""
+    cached = _SOURCE_HASH_CACHE.get(source_path)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    try:
+        with open(source_path, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        return ""
+    _SOURCE_HASH_CACHE[source_path] = (st.st_mtime_ns, st.st_size, digest)
+    return digest
+
+
 def kernel_identity(tuner: Any) -> Dict[str, Any]:
     jit_fn, wrappers = unwrap_to_jit_function(tuner.fn)
     py_fn = getattr(jit_fn, "fn", jit_fn)
     kernel_id = getattr(py_fn, "__name__", getattr(tuner, "__name__", "?"))
     source_path = getattr(getattr(py_fn, "__code__", None), "co_filename", "")
-    source_sha256 = ""
-    if source_path and os.path.isfile(source_path):
-        with open(source_path, "rb") as handle:
-            source_sha256 = hashlib.sha256(handle.read()).hexdigest()
+    source_sha256 = _file_sha256(source_path) if source_path else ""
     arg_names = list(getattr(jit_fn, "arg_names", []))
     return {
         "kernel_id": kernel_id,

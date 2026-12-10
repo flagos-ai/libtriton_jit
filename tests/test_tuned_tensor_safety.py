@@ -1,10 +1,15 @@
 """Storage/layout and interleaved invocation regressions."""
+
 import importlib.util
 import json
+import os
 import sys
 import threading
+import time
 import types
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -118,7 +123,9 @@ tuner._bench = types.MethodType(interleave, tuner)
 
 def first():
     try:
-        resolver.resolve_with_tuner(tuner, lib, (7,), {}, grid=(1,))
+        resolver.resolve_with_tuner(
+            tuner, lib, (7,), {}, grid=(1,), benchmark_lock=nullcontext()
+        )
     except Exception as error:
         errors.append(repr(error))
 
@@ -127,10 +134,79 @@ worker = threading.Thread(target=first, daemon=True)
 worker.start()
 if not entered.wait(3):
     raise TimeoutError("first call did not enter")
-resolver.resolve_with_tuner(tuner, lib, (9,), {}, grid=(1,))
+resolver.resolve_with_tuner(
+    tuner, lib, (9,), {}, grid=(1,), benchmark_lock=nullcontext()
+)
 second_done.set()
 worker.join(4)
 check("different_keys", not errors and not worker.is_alive(), errors=errors)
+
+# Without an explicit benchmark_lock on libentry, resolve_with_tuner must still
+# serialise concurrent cold benchmarks via the fallback lock.
+tuner_ser, lib_ser = make(["M", "BLOCK"], ["M"])
+active_bench = 0
+max_overlap = 0
+overlap_mu = threading.Lock()
+
+
+def serial_probe(self, M, config, **kwargs):
+    global active_bench, max_overlap
+    with overlap_mu:
+        active_bench += 1
+        if active_bench > max_overlap:
+            max_overlap = active_bench
+    time.sleep(0.01)
+    with overlap_mu:
+        active_bench -= 1
+    return (1.0, 1.0, 1.0)
+
+
+tuner_ser._bench = types.MethodType(serial_probe, tuner_ser)
+threads = [
+    threading.Thread(
+        target=lambda m=m: resolver.resolve_with_tuner(
+            tuner_ser, lib_ser, (m,), {}, grid=(1,)
+        )
+    )
+    for m in (11, 13)
+]
+for th in threads:
+    th.start()
+for th in threads:
+    th.join(4)
+check(
+    "default_lock_serialises",
+    max_overlap == 1 and all(not th.is_alive() for th in threads),
+    max_overlap=max_overlap,
+)
+
+# Over-budget calls must fail upfront before allocating any tensor clones.
+tuner_budget, lib_budget = make(["x", "y", "M", "BLOCK"], ["M"])
+big_a = torch.zeros(256, dtype=torch.float32)  # 1024 bytes
+big_b = torch.zeros(256, dtype=torch.float32)  # 1024 bytes
+clone_calls = 0
+real_clone = torch.Tensor.clone
+
+
+def counting_clone(self, *c_args, **c_kwargs):
+    global clone_calls
+    clone_calls += 1
+    return real_clone(self, *c_args, **c_kwargs)
+
+
+with patch.dict(os.environ, {"TRITON_JIT_BENCH_MAX_BYTES": "1500"}), patch.object(
+    torch.Tensor, "clone", counting_clone
+):
+    budget_out = resolver.resolve_with_tuner(
+        tuner_budget, lib_budget, (big_a, big_b, 16), {}, grid=(1,)
+    )
+check(
+    "budget_precheck_no_alloc",
+    "TRITON_JIT_BENCH_MAX_BYTES" in budget_out.get("unsupported", "")
+    and clone_calls == 0,
+    clone_calls=clone_calls,
+    answer=budget_out,
+)
 
 # Model ordinary Python run() owning the original tuner while the resolver uses a copy.
 tuner, lib = make(["M", "BLOCK"], ["M"])

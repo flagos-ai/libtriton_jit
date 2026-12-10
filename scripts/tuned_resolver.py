@@ -509,6 +509,40 @@ def _release_local(local: Any) -> None:
         state["_tuned_resolver_local"] = True
 
 
+def _validate_bench_tensor(torch_mod: Any, value: Any) -> None:
+    if (
+        value.layout != torch_mod.strided
+        or value.is_conj()
+        or value.is_neg()
+        or value.is_quantized
+    ):
+        raise _UnsupportedBenchmark("benchmark requires ordinary strided tensor views")
+
+
+def _check_clone_budget(values: Iterable[Any]) -> None:
+    """Reject unsupported views or over-budget sets before allocating copies."""
+    try:
+        import torch
+    except ImportError:
+        return
+    budget = int(os.environ.get("TRITON_JIT_BENCH_MAX_BYTES", str(1024**3)))
+    seen = set()
+    used = 0
+    for value in values:
+        if not torch.is_tensor(value):
+            continue
+        _validate_bench_tensor(torch, value)
+        storage = value.untyped_storage()
+        key = (value.device, storage._cdata)
+        if key not in seen:
+            seen.add(key)
+            used += storage.nbytes()
+            if used > budget:
+                raise _UnsupportedBenchmark(
+                    "benchmark storage copies exceed TRITON_JIT_BENCH_MAX_BYTES"
+                )
+
+
 def _argument_cloner():
     """Copy backing storage once, retaining strides, offsets and aliases.
 
@@ -529,24 +563,16 @@ def _argument_cloner():
         nonlocal used
         if not torch.is_tensor(value):
             return value
-        if (
-            value.layout != torch.strided
-            or value.is_conj()
-            or value.is_neg()
-            or value.is_quantized
-        ):
-            raise _UnsupportedBenchmark(
-                "benchmark requires ordinary strided tensor views"
-            )
+        _validate_bench_tensor(torch, value)
         storage = value.untyped_storage()
         key = (value.device, storage._cdata)
         if key not in storages:
             size = storage.nbytes()
-            used += size
-            if used > budget:
+            if used + size > budget:
                 raise _UnsupportedBenchmark(
                     "benchmark storage copies exceed TRITON_JIT_BENCH_MAX_BYTES"
                 )
+            used += size
             with torch.no_grad():
                 raw = torch.empty(0, dtype=torch.uint8, device=value.device).set_(
                     storage, 0, (size,), (1,)
@@ -564,6 +590,7 @@ def _argument_cloner():
 
 
 def _clone_arguments(args, kwargs):
+    _check_clone_budget([*args, *kwargs.values()])
     clone = _argument_cloner()
     return tuple(clone(value) for value in args), {
         name: clone(value) for name, value in kwargs.items()
@@ -809,6 +836,7 @@ def _run_native_selection(
         if not clone_tensors:
             return value
         if cloner is None:
+            _check_clone_budget([*args, *kwargs.values()])
             cloner = _argument_cloner()
         return cloner(value)
 
@@ -957,6 +985,7 @@ def resolve_with_tuner(
     kwargs: Dict[str, Any],
     grid: Any = None,
     clone_tensors: bool = True,
+    benchmark_lock: Any = None,
 ) -> Dict[str, Any]:
     """Resolve and describe the configuration for one launch of a LibTuner.
 
@@ -980,10 +1009,16 @@ def resolve_with_tuner(
     grid_fn = build_grid(grid, tuner, args, kwargs)
     if grid_fn is not None:
         launch_kwargs = {"grid": grid_fn, "warmup": False}
+    lock = (
+        benchmark_lock
+        if benchmark_lock is not None
+        else getattr(libentry_module, "benchmark_lock", None)
+    )
     try:
-        # Participating libraries share this lock with native _bench. It also
-        # protects scratch allocation from another tuner's graph capture.
-        with getattr(libentry_module, "benchmark_lock", nullcontext()):
+        # Participating libraries share their benchmark_lock with native _bench;
+        # without one, fall back to the module-level lock so concurrent C++
+        # cold benchmarks do not pollute each other's timings or libcache.
+        with lock if lock is not None else _native_benchmark_lock:
             config, config_key = _select_config(
                 tuner, libcache, args, kwargs, launch_kwargs, clone_tensors
             )
