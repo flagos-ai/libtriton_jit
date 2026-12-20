@@ -21,14 +21,11 @@
 name: Build RPM Packages
 
 on:
-  push:
-    tags:
-      - 'v*'
   pull_request:
     branches: [ main, master, multi-backend ]
     # Only what changes the package. A package built on a source PR is
-    # published nowhere and downloaded by no one; release tags above still
-    # build, and a build can be requested by hand.
+    # published nowhere and downloaded by no one. Packages published to
+    # the FlagOS repositories are built by flagos-ai/build-infra.
     paths:
       - 'packaging/rpm/**'
       - '.github/workflows/build-rpm.yml'
