@@ -22,9 +22,11 @@ RUN rpmdev-setuptree
 WORKDIR /workspace
 COPY . /workspace/
 
-# Create source tarball
-RUN tar czf /root/rpmbuild/SOURCES/libtriton-jit-0.1.0.tar.gz \
-    --transform 's,^\.,libtriton-jit-0.1.0,' \
+# Create source tarball matching the stamped spec Version
+RUN pkg_ver="$(awk '/^Version:[[:space:]]*/ {print $2; exit}' /workspace/packaging/rpm/libtriton-jit.spec)" && \
+    test -n "${pkg_ver}" && \
+    tar czf "/root/rpmbuild/SOURCES/libtriton-jit-${pkg_ver}.tar.gz" \
+    --transform "s,^\.,libtriton-jit-${pkg_ver}," \
     --exclude='.git' \
     --exclude='build' \
     --exclude='build-*.log' \

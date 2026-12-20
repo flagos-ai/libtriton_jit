@@ -14,20 +14,28 @@ case "${ID}" in
         ;;
     openEuler)
         json_package=nlohmann-json-devel
-        python_packages='torch==2.8.0+cpu triton==3.4.0 pybind11==3.1.0'
-        torch_index=(--extra-index-url https://download.pytorch.org/whl/cpu)
+        if [ "${BACKEND:-CUDA}" = CUDA ]; then
+            python_packages='torch==2.8.0+cu128 triton==3.4.0 pybind11==3.1.0'
+            torch_index=(--extra-index-url https://download.pytorch.org/whl/cu128)
+        else
+            python_packages='torch==2.8.0+cpu triton==3.4.0 pybind11==3.1.0'
+            torch_index=(--extra-index-url https://download.pytorch.org/whl/cpu)
+        fi
         # The 24.03 image has no dist macro by default.
         printf '%%dist .oe%s\n' "${VERSION_ID//./}" > /etc/rpm/macros.libtriton-jit-dist
         ;;
     fedora)
         # Python 3.14 has no torch 2.8 or Triton 3.4 wheels.
-        python_packages='torch==2.9.0+cpu triton==3.5.0 pybind11==3.1.0'
-        torch_index=(--extra-index-url https://download.pytorch.org/whl/cpu)
-        if [ "${BACKEND}" = CUDA ]; then
+        if [ "${BACKEND:-CUDA}" = CUDA ]; then
+            python_packages='torch==2.9.0+cu128 triton==3.5.0 pybind11==3.1.0'
+            torch_index=(--extra-index-url https://download.pytorch.org/whl/cu128)
             curl -fsSL -o /etc/yum.repos.d/cuda-fedora43.repo \
                 https://developer.download.nvidia.com/compute/cuda/repos/fedora43/x86_64/cuda-fedora43.repo
             dnf install -y cuda-nvcc-13-2 cuda-cudart-devel-13-2 \
-                cuda-driver-devel-13-2 cuda-cccl-13-2
+                cuda-driver-devel-13-2 cuda-cccl-13-2 cuda-nvrtc-devel-13-2
+        else
+            python_packages='torch==2.9.0+cpu triton==3.5.0 pybind11==3.1.0'
+            torch_index=(--extra-index-url https://download.pytorch.org/whl/cpu)
         fi
         ;;
     *)
@@ -41,8 +49,8 @@ dnf install -y rpm-build rpmdevtools cmake ninja-build gcc-c++ fmt-devel \
     findutils tar gzip
 dnf clean all
 
-# The new distro builds need only libtorch's C++ API. A CPU wheel avoids
-# pulling a second CUDA toolkit into the build; the library uses libcuda.
+# CUDA builds require CUDA-enabled PyTorch wheels because libtriton_jit_torch_resolver
+# includes c10/cuda headers and links libc10_cuda.
 # Explicit overrides retain the vendor-specific Python environment contract.
 if [ -n "${PYTHON_PACKAGES:-}" ]; then
     python_packages=${PYTHON_PACKAGES}

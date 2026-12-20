@@ -13,14 +13,15 @@ This directory contains packaging configurations for building Debian (.deb) and 
 
 ```bash
 cd packaging/debian/build-helpers
-./build-libtriton-jit.sh --base-image nvidia/cuda:12.8.0-devel-ubuntu22.04 --output-dir ./output
+./build-libtriton-jit.sh --base-image nvidia/cuda:12.8.0-devel-ubuntu24.04 --output-dir ./output
+./build-libtriton-jit.sh --base-image nvidia/cuda:12.8.0-devel-ubuntu22.04 --output-dir ./output-u2204
 ```
 
 ### Manual build
 
 ```bash
 cd packaging/debian
-docker build --build-arg BASE_IMAGE=nvidia/cuda:12.8.0-devel-ubuntu22.04 -f Dockerfile.deb -t libtriton-jit-builder ../../
+docker build --build-arg BASE_IMAGE=nvidia/cuda:12.8.0-devel-ubuntu24.04 -f Dockerfile.deb -t libtriton-jit-builder ../../
 ```
 
 ## Building RPM Packages
@@ -55,14 +56,15 @@ docker build --build-arg BASE_IMAGE=nvidia/cuda:12.6.0-devel-rockylinux9 -f Dock
 
 ## GitHub Actions
 
-The `.github/workflows/build-deb.yml` and `build-rpm.yml` workflows build
-packages on tag push (`v*`) and on PRs that touch packaging, targeting the
-FlagOS NVIDIA environment:
-- Debian packages on Ubuntu 22.04 + CUDA 12.8
+The `.github/workflows/build-deb.yml` and `build-rpm.yml` workflows verify
+packaging builds on PRs that touch packaging (release packages are built and
+published centrally by `flagos-ai/build-infra`), targeting the FlagOS NVIDIA
+environment:
+- Debian packages on Ubuntu 22.04 (Python 3.10) and Ubuntu 24.04 (Python 3.12) + CUDA 12.8
 - RPM packages on Rocky Linux 9, openEuler 24.03 and Fedora 43
-- The openEuler and Fedora RPMs are installed together with their development
-  packages in clean distribution containers. GPU execution requires a separate
-  driver and matching Python runtime environment.
+- Built RPMs and development packages are verified by installing into clean
+  distribution containers. GPU execution requires a separate driver and
+  matching Python runtime environment.
 
 ## Dependencies
 
@@ -86,12 +88,13 @@ FlagOS NVIDIA environment:
 
 | Format | CUDA | Python | PyTorch | Triton | pybind11 |
 | --- | --- | --- | --- | --- | --- |
-| DEB | 12.8 | 3.12 | 2.10.0+cu128 | 3.6.0 | 3.0.3 |
+| DEB (Ubuntu 22.04) | 12.8 | 3.10 | 2.10.0+cu128 | 3.6.0 | 3.0.3 |
+| DEB (Ubuntu 24.04) | 12.8 | 3.12 | 2.10.0+cu128 | 3.6.0 | 3.0.3 |
 | RPM (EL9) | 12.6 | 3.9 | 2.8.0 | 3.4.0 | 3.1.0 |
-| RPM (openEuler 24.03) | 13.0 | 3.11 | 2.8.0+cpu | 3.4.0 | 3.1.0 |
-| RPM (Fedora 43) | 13.2 | 3.14 | 2.9.0+cpu | 3.5.0 | 3.1.0 |
+| RPM (openEuler 24.03) | 13.0 | 3.11 | 2.8.0+cu128 | 3.4.0 | 3.1.0 |
+| RPM (Fedora 43) | 13.2 | 3.14 | 2.9.0+cu128 | 3.5.0 | 3.1.0 |
 
-The two new RPM builds use CPU PyTorch wheels for the C++ headers and libraries.
+All NVIDIA RPM builds use CUDA-enabled PyTorch wheels because `libtriton_jit_torch_resolver.so` includes `c10/cuda` headers and links `libc10_cuda`.
 The NVIDIA backend calls the CUDA driver API directly. The CUDA toolkit is a
 build input and is not shipped in the RPM. At runtime, use the same PyTorch
 version and Python ABI, plus an NVIDIA driver compatible with the build toolkit.

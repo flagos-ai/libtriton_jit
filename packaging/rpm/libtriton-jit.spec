@@ -1,6 +1,6 @@
 # Vendor flavor and the matching CMake backend policy. Override at build
 # time for other backends, e.g.:
-#   rpmbuild --define "vendor mthreads" --define "backend MUSA" ...
+#   rpmbuild --define "vendor_flavor mthreads" --define "backend MUSA" ...
 # The source already supports the MUSA (Moore Threads) and MACA (MetaX)
 # backends; only the build environment (SDK + torch) differs per vendor.
 %{!?vendor_flavor: %global vendor_flavor nvidia}
@@ -8,7 +8,7 @@
 
 # CUDA and PyTorch are supplied by the selected vendor environment, not the
 # RPM database. Keep automatic requirements for distro libraries and Python.
-%global __requires_exclude ^(libcuda[.]so[.]1|libcudart[.]so[.][0-9]+|libtorch(_cpu|_cuda|_python)?[.]so|libc10(_cuda)?[.]so)[(][)][(]64bit[)]$
+%global __requires_exclude ^(libcuda[.]so[.]1[(][)]|libcudart[.]so[.][0-9]+[(](libcudart[.]so[.][0-9]+)?[)]|(libtorch(_cpu|_cuda|_python)?|libc10(_cuda)?)[.]so[(][)])[(]64bit[)]$
 
 Name:           libtriton-jit-%{vendor_flavor}
 Version:        0.1.0
