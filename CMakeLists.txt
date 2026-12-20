@@ -92,6 +92,7 @@ else()
     set(TRITON_BACKEND_NAME "${BACKEND}")
 endif()
 add_compile_definitions(BACKEND_NAME="${TRITON_BACKEND_NAME}")
+add_compile_definitions(TRITON_JIT_BACKEND_ID="${BACKEND}")
 
 # ==============================================================================
 # Project-wide Settings
@@ -150,6 +151,7 @@ option(TRITON_JIT_USE_EXTERNAL_FMTLIB "Use external fmtlib" OFF)
 option(TRITON_JIT_USE_EXTERNAL_PYBIND11 "Use external pybind11 library" ON)
 
 option(TRITON_JIT_INSTALL "Install the packages" ${PROJECT_IS_TOP_LEVEL})
+option(TRITON_JIT_BUILD_TORCH_RESOLVER "Build the torch-side tuned-config resolver (links libtorch_python)" ON)
 
 # ==============================================================================
 # Dependencies: Python & Torch (common to all backends)

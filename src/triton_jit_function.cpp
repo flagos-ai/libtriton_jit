@@ -21,9 +21,11 @@
 #include "triton_jit/triton_jit_function.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,16 +35,44 @@
 
 namespace triton_jit {
 
-static void ensure_initialized() {
-  // Use std::call_once to ensure initialization happens only once
-  static std::once_flag init_flag;
-  std::call_once(init_flag, []() {
-    c10::initLogging();
-    if (!Py_IsInitialized()) {
-      Py_InitializeEx(false);
+namespace {
+
+  void prepend_sys_path_once(pybind11::list& path, const std::string& dir) {
+    if (dir.empty()) {
+      return;
     }
+    pybind11::str entry(dir);
+    if (!path.contains(entry)) {
+      path.insert(0, entry);
+    }
+  }
+
+}  // namespace
+
+void ensure_initialized() {
+  static std::atomic<bool> initialized {false};
+  if (initialized.load(std::memory_order_acquire)) {
+    return;
+  }
+  namespace py = pybind11;
+  // Enforce lock order init_mu -> GIL so a thread holding the GIL cannot
+  // deadlock against another thread holding init_mu while waiting for the GIL.
+  std::optional<py::gil_scoped_release> release_held_gil;
+  if (Py_IsInitialized() && PyGILState_Check()) {
+    release_held_gil.emplace();
+  }
+  static std::mutex init_mu;
+  std::lock_guard<std::mutex> lock(init_mu);
+  if (initialized.load(std::memory_order_relaxed)) {
+    return;
+  }
+  c10::initLogging();
+  const bool embedded_init = !Py_IsInitialized();
+  if (embedded_init) {
+    Py_InitializeEx(false);
+  }
+  {
     // Set Python os.environ directly via pybind11
-    namespace py = pybind11;
     py::gil_scoped_acquire gil;
     py::module_::import("os").attr("environ")["TRITON_JIT_BACKEND"] = BACKEND_NAME;
 
@@ -60,7 +90,13 @@ static void ensure_initialized() {
         std::cerr << "Warning: Failed to import torch_gcu: " << e.what() << std::endl;
       }
     }
-  });
+  }
+  if (embedded_init) {
+    // Release the initializing thread's GIL so subsequent py::gil_scoped_acquire
+    // scopes from any C++ thread can acquire and release it normally.
+    (void)PyEval_SaveThread();
+  }
+  initialized.store(true, std::memory_order_release);
 }
 
 template <BackendPolicy Backend>
@@ -73,7 +109,8 @@ TritonJITFunctionImpl<Backend>::TritonJITFunctionImpl(std::string_view path, std
 
   std::filesystem::path script_dir = get_script_dir();
   py::module_ sys = py::module_::import("sys");
-  sys.attr("path").attr("insert")(0, script_dir.c_str());
+  py::list sys_path = sys.attr("path");
+  prepend_sys_path_once(sys_path, script_dir.string());
   py::module_ mod = py::module_::import("gen_ssig");
   py::object fn = mod.attr("extract_static_signature");
   py::object ans = fn(this->file_path_, this->function_name_);
@@ -95,7 +132,8 @@ TritonJITFunctionImpl<Backend>::TritonJITFunctionImpl(std::string_view path, std
 template <BackendPolicy Backend>
 const TritonKernelImpl<Backend>& TritonJITFunctionImpl<Backend>::get_kernel(std::string_view _signature,
                                                                             const CompileOptions& opts,
-                                                                            int device_index) const {
+                                                                            int device_index,
+                                                                            void* stream) const {
   std::string signature(_signature);
   // The cache key must encode everything that changes the compiled artifact. The old
   // key was just "{signature};{device_index}", so two launches that differed only in
@@ -103,8 +141,16 @@ const TritonKernelImpl<Backend>& TritonJITFunctionImpl<Backend>::get_kernel(std:
   // silently reused the first one's binary. Fold those compile options into the key.
   std::string key = detail::make_kernel_cache_key(signature, device_index, opts);
 
-  auto pos = this->overloads_.find(key);
-  if (pos == this->overloads_.end()) {
+  {
+    std::lock_guard<std::mutex> lock(overloads_mu_);
+    auto pos = this->overloads_.find(key);
+    if (pos != this->overloads_.end()) return pos->second;
+  }
+  {
+    // Fail fast instead of compiling (and entering Python) while frozen or
+    // while the launch stream is being captured into a graph.
+    detail::refuse_if_frozen(stream,
+                             fmt::format("{}:{} [{}]", this->file_path_, this->function_name_, signature));
     if (std::getenv("LTJ_DUMP_KEY")) {
       fmt::print(stderr, "[LTJ_CACHE_MISS] key={}\n", key);
     }
@@ -115,7 +161,8 @@ const TritonKernelImpl<Backend>& TritonJITFunctionImpl<Backend>::get_kernel(std:
 
     std::filesystem::path script_dir = get_script_dir();
     py::module_ sys = py::module_::import("sys");
-    sys.attr("path").attr("insert")(0, script_dir.c_str());
+    py::list sys_path = sys.attr("path");
+    prepend_sys_path_once(sys_path, script_dir.string());
     py::module_ mod = py::module_::import("standalone_compile");
     py::object fn = mod.attr("compile_a_kernel");
     py::object ans;
@@ -124,8 +171,13 @@ const TritonKernelImpl<Backend>& TritonJITFunctionImpl<Backend>::get_kernel(std:
       for (const auto& kv : opts.extra) {
         extra_dict[py::str(kv.first)] = py::str(kv.second);
       }
-      ans = fn(this->file_path_, this->function_name_, signature, opts.num_warps, opts.num_stages,
-               device_index, extra_dict);
+      ans = fn(this->file_path_,
+               this->function_name_,
+               signature,
+               opts.num_warps,
+               opts.num_stages,
+               device_index,
+               extra_dict);
     } catch (const py::error_already_set& e) {
       std::cerr << "Python exception: " << e.what() << std::endl;
       throw;
@@ -134,14 +186,10 @@ const TritonKernelImpl<Backend>& TritonJITFunctionImpl<Backend>::get_kernel(std:
     std::string cache_dir = ans.cast<std::string>();
     TritonKernelImpl<Backend> k(cache_dir, this->function_name_);
 
-    auto result = this->overloads_.emplace(std::move(key), std::move(k));
-    if (result.second) {
-      pos = result.first;
-    } else {
-      throw std::runtime_error("Unable to emplace the kernel into TritonJITFunctionImpl's cache");
-    }
+    std::lock_guard<std::mutex> lock(overloads_mu_);
+    auto result = this->overloads_.try_emplace(std::move(key), std::move(k));
+    return result.first->second;
   }
-  return pos->second;
 }
 
 }  // namespace triton_jit
@@ -177,7 +225,9 @@ template class triton_jit::TritonJITFunctionImpl<triton_jit::GcuBackend>;
 
 namespace {
 struct GcuLibAutoInit {
-  GcuLibAutoInit() { triton_jit::ensure_initialized(); }
+  GcuLibAutoInit() {
+    triton_jit::ensure_initialized();
+  }
 };
 static GcuLibAutoInit gcu_lib_auto_init_;
 }  // namespace
