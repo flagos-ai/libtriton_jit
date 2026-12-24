@@ -45,6 +45,15 @@ jobs:
           - vendor: nvidia
             base_image: "nvidia/cuda:12.6.0-devel-rockylinux9"
             label: "rocky9-cuda1260"
+            install_image: "rockylinux:9"
+          - vendor: nvidia
+            base_image: "openeuler/cuda:13.0.0-oe2403lts"
+            label: "oe2403"
+            install_image: "openeuler/openeuler:24.03-lts"
+          - vendor: nvidia
+            base_image: "fedora:43"
+            label: "fedora43"
+            install_image: "fedora:43"
           # Other vendors are ready in the packaging (source supports the
           # MUSA/MACA backends); enable each once a base image carrying the
           # vendor SDK + matching torch is available.
@@ -69,6 +78,26 @@ jobs:
             --vendor "${{ matrix.vendor }}" \
             --base-image "${{ matrix.base_image }}" \
             --output-dir "${{ github.workspace }}/output"
+
+      - name: Verify installation in a clean distribution
+        if: ${{ matrix.install_image != '' }}
+        run: |
+          docker run --rm -v "$PWD/output/rpms:/pkg:ro" \
+            "${{ matrix.install_image }}" bash -ec '
+              . /etc/os-release
+              case "${ID}" in
+                rocky|rhel|almalinux|centos)
+                  dnf install -y epel-release dnf-plugins-core
+                  dnf config-manager --set-enabled crb 2>/dev/null || true
+                  ;;
+              esac
+              dnf install -y --setopt=install_weak_deps=False /pkg/*.rpm
+              rpm -V libtriton-jit-nvidia libtriton-jit-nvidia-devel
+              test -f /usr/lib64/libtriton_jit.so
+              test -f /usr/lib64/libtriton_jit_torch_resolver.so
+              test -f /usr/share/triton_jit/scripts/standalone_compile.py
+              test -f /usr/lib64/cmake/TritonJIT/TritonJITConfig.cmake
+            '
 
       - name: Upload RPM packages
         uses: actions/upload-artifact@v4

@@ -1,6 +1,6 @@
 # Vendor flavor and the matching CMake backend policy. Override at build
 # time for other backends, e.g.:
-#   rpmbuild --define "vendor mthreads" --define "backend MUSA" ...
+#   rpmbuild --define "vendor_flavor mthreads" --define "backend MUSA" ...
 # The source already supports the MUSA (Moore Threads) and MACA (MetaX)
 # backends; only the build environment (SDK + torch) differs per vendor.
 %{!?vendor_flavor: %global vendor_flavor nvidia}
@@ -8,7 +8,7 @@
 
 # CUDA and PyTorch are supplied by the selected vendor environment, not the
 # RPM database. Keep automatic requirements for distro libraries and Python.
-%global __requires_exclude ^(libcuda[.]so[.]1|libcudart[.]so[.][0-9]+|libtorch(_cpu|_cuda|_python)?[.]so|libc10(_cuda)?[.]so)[(][)][(]64bit[)]$
+%global __requires_exclude ^(libcuda[.]so[.]1[(][)]|libcudart[.]so[.][0-9]+[(](libcudart[.]so[.][0-9]+)?[)]|(libtorch(_cpu|_cuda|_python)?|libc10(_cuda)?)[.]so[(][)])[(]64bit[)]$
 
 Name:           libtriton-jit-%{vendor_flavor}
 Version:        0.1.0
@@ -21,12 +21,22 @@ Source0:        libtriton-jit-%{version}.tar.gz
 
 # Minimal BuildRequires - CUDA, PyTorch, Triton are container-provided
 BuildRequires:  cmake
+%if 0%{?openEuler}
+BuildRequires:  python3-ninja
+%else
 BuildRequires:  ninja-build
+%endif
 BuildRequires:  gcc-c++
 BuildRequires:  fmt-devel >= 8.1.1
+%if 0%{?openEuler}
+BuildRequires:  nlohmann-json-devel >= 3.10.5
+%else
 BuildRequires:  json-devel >= 3.10.5
+%endif
 BuildRequires:  python3-devel
 BuildRequires:  patchelf
+# standalone_compile.py imports packaging in the runtime Python environment.
+Requires:       python3-packaging
 
 %description
 libtriton_jit is a C++ library providing Triton JIT runtime functionality.
@@ -50,9 +60,12 @@ export PYTHONPATH=$(python3 -c "import site; print(':'.join(site.getsitepackages
 export PATH=/usr/local/bin:$PATH
 # Find torch cmake path without importing torch (avoids cuDNN dependency at configure time)
 TORCH_CMAKE_PATH=$(python3 -c "import importlib.util; s=importlib.util.find_spec('torch'); import os; print(os.path.join(os.path.dirname(s.origin), 'share', 'cmake'))")
-%cmake \
+# openEuler 24.03 has no cmake_build/cmake_install macros. Use an explicit
+# build directory with the distro's configure flags and portable CMake steps.
+%cmake -S . -B build-rpm \
     -GNinja \
     -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_LIBDIR:PATH=%{_libdir} \
     -DBACKEND=%{backend} \
     -DCMAKE_CUDA_FLAGS="-Xcompiler -fPIE" \
     -DTorch_ROOT="${TORCH_CMAKE_PATH}" \
@@ -65,10 +78,10 @@ TORCH_CMAKE_PATH=$(python3 -c "import importlib.util; s=importlib.util.find_spec
     -DBUILD_TESTING=OFF \
     -DTRITON_JIT_INSTALL=ON
 
-%cmake_build
+cmake --build build-rpm -- %{?_smp_mflags}
 
 %install
-%cmake_install
+DESTDIR=%{buildroot} cmake --install build-rpm
 
 # Fix RPATH
 find %{buildroot}%{_libdir} -name "*.so*" -type f -exec patchelf --remove-rpath {} \; || true
